@@ -1,6 +1,7 @@
 pub mod atlas_repacker;
 pub mod glb_writer;
 pub mod lod;
+pub mod multi_material_merger;
 pub mod octree;
 pub mod simplifier;
 pub mod texture_compress;

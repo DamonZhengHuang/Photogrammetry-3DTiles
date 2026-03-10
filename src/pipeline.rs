@@ -9,6 +9,7 @@ use crate::error::{PhotoTilerError, Result};
 use crate::ingestion::{self, IngestionResult};
 use crate::tiling::{lod, tileset_writer};
 use crate::transform::{self, TransformResult};
+use crate::types::{IndexedMesh, MaterialLibrary};
 
 /// Summary of a completed pipeline run.
 #[derive(Debug)]
@@ -93,6 +94,34 @@ impl Pipeline {
 
         let mesh_count = meshes.len();
 
+        // Pre-merge multiple meshes with different materials into a single mesh with LOD texture atlases
+        // This is essential for ODM models with multiple texture materials
+        // Generate 4 LOD levels for texture resolution scaling
+        let lod_texture_levels = 4u32;
+        let (meshes, lod_materials): (Vec<IndexedMesh>, Vec<MaterialLibrary>) = if mesh_count > 1 && config.texture.enabled {
+            info!("Pre-merging {} meshes with multi-material textures (LOD levels: {})", mesh_count, lod_texture_levels);
+            if let Some(merged) = crate::tiling::multi_material_merger::merge_multi_material_meshes_with_lod(
+                &meshes,
+                &materials,
+                &config.texture,
+                lod_texture_levels,
+            ) {
+                info!(
+                    vertices = merged.mesh.vertex_count(),
+                    triangles = merged.mesh.triangle_count(),
+                    lod_levels = merged.lod_materials.len(),
+                    "Multi-material LOD merge complete"
+                );
+                (vec![merged.mesh], merged.lod_materials)
+            } else {
+                (meshes, vec![materials])
+            }
+        } else {
+            (meshes, vec![materials])
+        };
+
+        let mesh_count = meshes.len();
+
         // Move meshes into LOD generation (no extra copies)
         let lod_chains: Vec<_> = meshes
             .into_iter()
@@ -129,12 +158,12 @@ impl Pipeline {
         );
 
         // Build tile hierarchy and write GLBs eagerly to disk
-        info!("Building tile hierarchy");
-        let tileset_output = tileset_writer::build_tileset(
+        info!("Building tile hierarchy with {} LOD texture levels", lod_materials.len());
+        let tileset_output = tileset_writer::build_tileset_with_lod_materials(
             lod_chains,
             &bounds,
             &config.tiling,
-            &materials,
+            &lod_materials,
             &config.texture,
             &config.output,
         );

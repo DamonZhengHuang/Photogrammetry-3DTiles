@@ -78,7 +78,12 @@ fn write_tile_glb_to_disk(
     };
 
     let glb_data = if texture_config.enabled && mesh.has_uvs() {
-        if let Some(result) = atlas_repacker::repack_atlas(mesh, materials, texture_config) {
+        // First try cropping atlas to UV bounds (for pre-merged meshes)
+        // This preserves texture quality by only including the used portion
+        if let Some(result) = atlas_repacker::crop_atlas_to_uv_bounds(mesh, materials, texture_config) {
+            write_glb_compressed(&result.mesh, materials, Some(&result.atlas_texture))
+        } else if let Some(result) = atlas_repacker::repack_atlas(mesh, materials, texture_config) {
+            // Fall back to full atlas repacking
             write_glb_compressed(&result.mesh, materials, Some(&result.atlas_texture))
         } else {
             write_glb_compressed(mesh, materials, None)
@@ -118,6 +123,27 @@ pub fn build_tileset(
     texture_config: &TextureConfig,
     out_dir: &Path,
 ) -> TilesetOutput {
+    // Single material library - use for all depths
+    build_tileset_with_lod_materials(
+        lod_chains,
+        bounds,
+        config,
+        &[materials.clone()],
+        texture_config,
+        out_dir,
+    )
+}
+
+/// Build a tile hierarchy with LOD-aware texture selection.
+/// Different depth levels use different resolution textures from lod_materials.
+pub fn build_tileset_with_lod_materials(
+    lod_chains: Vec<LodChain>,
+    bounds: &BoundingBox,
+    config: &TilingConfig,
+    lod_materials: &[MaterialLibrary],
+    texture_config: &TextureConfig,
+    out_dir: &Path,
+) -> TilesetOutput {
     // Merge all LOD-0 (finest) meshes into a single mesh
     let mut merged = IndexedMesh::default();
     for chain in &lod_chains {
@@ -132,14 +158,14 @@ pub fn build_tileset(
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
 
-    let root = build_tile_recursive(
+    let root = build_tile_recursive_with_lod(
         merged,
         bounds,
         0,
         config.max_depth,
         config.max_triangles_per_tile,
         "root",
-        materials,
+        lod_materials,
         texture_config,
         out_dir,
     );
@@ -254,6 +280,135 @@ fn build_tile_recursive(
                 max_tris,
                 &child_addr,
                 materials,
+                texture_config,
+                out_dir,
+            )
+        })
+        .collect();
+
+    TileNode {
+        address: address.into(),
+        level: depth,
+        bounds: *bounds,
+        geometric_error,
+        content,
+        children,
+    }
+}
+
+/// Recursively build tiles with LOD-aware texture selection.
+/// Uses lower resolution textures for shallower (farther) tiles.
+fn build_tile_recursive_with_lod(
+    mesh: IndexedMesh,
+    bounds: &BoundingBox,
+    depth: u32,
+    max_depth: u32,
+    max_tris: usize,
+    address: &str,
+    lod_materials: &[MaterialLibrary],
+    texture_config: &TextureConfig,
+    out_dir: &Path,
+) -> TileNode {
+    let is_leaf = mesh.triangle_count() <= max_tris || depth >= max_depth;
+    
+    // Select material based on whether this is a leaf node (closest view = highest res)
+    // LOD index 0 = highest resolution, LOD index N = lowest resolution
+    // Leaf nodes (closest view) -> LOD 0 (highest res)
+    // Non-leaf nodes (farther view) -> Higher LOD index (lower res)
+    let lod_count = lod_materials.len();
+    let lod_idx = if lod_count <= 1 {
+        0
+    } else if is_leaf {
+        // Leaf nodes get highest resolution (LOD 0)
+        0
+    } else {
+        // Non-leaf nodes: map depth to LOD index
+        // depth 0 (root) -> lod_count-1 (lowest res)
+        // Higher depth -> lower LOD index (higher res)
+        let normalized = (depth as f32 / max_depth as f32).min(1.0);
+        let idx = ((1.0 - normalized) * (lod_count - 1) as f32).round() as usize;
+        idx.min(lod_count - 1)
+    };
+    let materials = &lod_materials[lod_idx];
+    
+    tracing::debug!(depth, max_depth, lod_idx, lod_count, is_leaf, address, "LOD texture selection");
+
+    let geometric_error = if is_leaf {
+        0.0
+    } else {
+        bounds.diagonal() * 0.5_f64.powi(depth as i32)
+    };
+
+    if is_leaf {
+        let content = if !mesh.is_empty() {
+            Some(write_tile_glb_to_disk(
+                &mesh, materials, texture_config, out_dir, address,
+            ))
+        } else {
+            None
+        };
+
+        return TileNode {
+            address: address.into(),
+            level: depth,
+            bounds: *bounds,
+            geometric_error,
+            content,
+            children: vec![],
+        };
+    }
+
+    let content_mesh = if mesh.triangle_count() < 64 {
+        mesh.clone()
+    } else {
+        let (ratio, lock_border) = if depth >= 3 {
+            (0.5, false)
+        } else {
+            (0.25, true)
+        };
+        simplify_mesh(&mesh, ratio, lock_border).mesh
+    };
+
+    let content = if !content_mesh.is_empty() {
+        Some(write_tile_glb_to_disk(
+            &content_mesh, materials, texture_config, out_dir, address,
+        ))
+    } else {
+        None
+    };
+    drop(content_mesh);
+
+    let sub_meshes = split_mesh(&mesh, bounds);
+    drop(mesh);
+
+    let child_tasks: Vec<_> = sub_meshes
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, sub)| {
+            if sub.is_empty() {
+                return None;
+            }
+            let child_addr = if address == "root" {
+                format!("{i}")
+            } else {
+                format!("{address}_{i}")
+            };
+            let cb = child_bounds(bounds, i);
+            Some((child_addr, sub, cb))
+        })
+        .collect();
+
+    let children: Vec<TileNode> = child_tasks
+        .into_par_iter()
+        .map(|(child_addr, sub, cb)| {
+            build_tile_recursive_with_lod(
+                sub,
+                &cb,
+                depth + 1,
+                max_depth,
+                max_tris,
+                &child_addr,
+                lod_materials,
                 texture_config,
                 out_dir,
             )

@@ -15,6 +15,91 @@ pub struct AtlasResult {
     pub atlas_texture: TextureData,
 }
 
+/// Crop atlas to the UV bounding box used by this mesh, preserving texture quality.
+/// This is used after pre-merging to avoid carrying the entire atlas in each tile.
+pub fn crop_atlas_to_uv_bounds(
+    mesh: &IndexedMesh,
+    materials: &MaterialLibrary,
+    config: &TextureConfig,
+) -> Option<AtlasResult> {
+    if !mesh.has_uvs() || mesh.uvs.is_empty() {
+        return None;
+    }
+
+    let mat_idx = mesh.material_index?;
+    let mat = materials.materials.get(mat_idx)?;
+    let tex_idx = mat.base_color_texture?;
+    let tex = materials.textures.get(tex_idx)?;
+
+    let source_image = decode_texture(tex)?;
+    let (src_w, src_h) = source_image.dimensions();
+
+    // Calculate UV bounding box used by this mesh
+    let mut min_u = f32::MAX;
+    let mut max_u = f32::MIN;
+    let mut min_v = f32::MAX;
+    let mut max_v = f32::MIN;
+
+    for uv in mesh.uvs.chunks_exact(2) {
+        min_u = min_u.min(uv[0]);
+        max_u = max_u.max(uv[0]);
+        min_v = min_v.min(uv[1]);
+        max_v = max_v.max(uv[1]);
+    }
+
+    // Add small padding to avoid edge artifacts
+    let padding = 0.01;
+    min_u = (min_u - padding).max(0.0);
+    max_u = (max_u + padding).min(1.0);
+    min_v = (min_v - padding).max(0.0);
+    max_v = (max_v + padding).min(1.0);
+
+    let u_range = max_u - min_u;
+    let v_range = max_v - min_v;
+
+    // Calculate crop region in pixels
+    let crop_x = (min_u * src_w as f32).floor() as u32;
+    let crop_y = (min_v * src_h as f32).floor() as u32;
+    let crop_w = ((u_range * src_w as f32).ceil() as u32).max(1).min(src_w - crop_x);
+    let crop_h = ((v_range * src_h as f32).ceil() as u32).max(1).min(src_h - crop_y);
+
+    tracing::debug!(
+        min_u, max_u, min_v, max_v,
+        crop_x, crop_y, crop_w, crop_h,
+        src_w, src_h,
+        "Cropping atlas to UV bounds"
+    );
+
+    // Crop the atlas
+    let cropped = image::imageops::crop_imm(&source_image, crop_x, crop_y, crop_w, crop_h).to_image();
+
+    // Remap UVs to the cropped atlas space
+    let mut new_uvs = Vec::with_capacity(mesh.uvs.len());
+    for uv in mesh.uvs.chunks_exact(2) {
+        let new_u = (uv[0] - min_u) / u_range;
+        let new_v = (uv[1] - min_v) / v_range;
+        new_uvs.push(new_u.clamp(0.0, 1.0));
+        new_uvs.push(new_v.clamp(0.0, 1.0));
+    }
+
+    let new_mesh = IndexedMesh {
+        positions: mesh.positions.clone(),
+        normals: mesh.normals.clone(),
+        uvs: new_uvs,
+        colors: mesh.colors.clone(),
+        indices: mesh.indices.clone(),
+        material_index: mesh.material_index,
+    };
+
+    // Compress the cropped atlas
+    let atlas_texture = texture_compress::compress_texture(&cropped, config);
+
+    Some(AtlasResult {
+        mesh: new_mesh,
+        atlas_texture,
+    })
+}
+
 /// A connected component of UV-space triangles.
 struct UvIsland {
     /// Face indices belonging to this island.
@@ -72,6 +157,27 @@ pub fn repack_atlas(
     // 2. BFS island detection
     let islands = detect_islands(mesh, &adjacency);
 
+    tracing::info!(
+        island_count = islands.len(),
+        face_count = mesh.triangle_count(),
+        src_w = src_w,
+        src_h = src_h,
+        "UV island detection complete"
+    );
+
+    // Debug: print first 3 islands' UV bounds
+    for (i, island) in islands.iter().take(3).enumerate() {
+        tracing::info!(
+            island_idx = i,
+            faces = island.faces.len(),
+            uv_min_u = island.uv_min[0],
+            uv_min_v = island.uv_min[1],
+            uv_max_u = island.uv_max[0],
+            uv_max_v = island.uv_max[1],
+            "Island UV bounds"
+        );
+    }
+
     if islands.is_empty() {
         return None;
     }
@@ -118,6 +224,18 @@ pub fn repack_atlas(
 
     // 6. Atlas compositing
     let atlas_image = composite_atlas(&source_image, &islands, &placements, atlas_size);
+
+    // DEBUG: Save atlas to file for inspection (first 3 tiles only)
+    static DEBUG_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let count = DEBUG_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if count < 3 {
+        let debug_path = format!("/tmp/atlas_debug_{}.png", count);
+        if let Err(e) = atlas_image.save(&debug_path) {
+            tracing::warn!("Failed to save debug atlas: {}", e);
+        } else {
+            tracing::info!(path = %debug_path, "Saved debug atlas image");
+        }
+    }
 
     // Downscale if the atlas exceeds the configured max_size
     let atlas_image = if atlas_size > config.max_size {
@@ -175,15 +293,37 @@ fn decode_texture(tex: &TextureData) -> Option<RgbaImage> {
     None
 }
 
+/// Quantize a position coordinate to an integer key for edge hashing.
+/// Using 1e5 precision (~0.01mm for meter-scale models).
+fn quantize_pos(v: f32) -> i64 {
+    (v as f64 * 1e5).round() as i64
+}
+
+/// Edge key based on quantized geometry positions (not vertex indices).
+/// This correctly identifies shared edges even when tobj::GPU_LOAD_OPTIONS
+/// has duplicated vertices with different UVs at the same position.
+type PosEdgeKey = ((i64, i64, i64), (i64, i64, i64));
+
+fn make_pos_edge_key(pos_a: [f32; 3], pos_b: [f32; 3]) -> PosEdgeKey {
+    let qa = (quantize_pos(pos_a[0]), quantize_pos(pos_a[1]), quantize_pos(pos_a[2]));
+    let qb = (quantize_pos(pos_b[0]), quantize_pos(pos_b[1]), quantize_pos(pos_b[2]));
+    if qa < qb { (qa, qb) } else { (qb, qa) }
+}
+
 /// Build edge adjacency map.
 ///
-/// Maps sorted edge vertex pairs to face indices.
+/// Maps sorted edge geometry positions to face indices.
 /// Two faces sharing a geometry edge are only considered adjacent if their
 /// UV coordinates at the shared vertices match (within epsilon), preventing
 /// merging of disconnected UV islands.
-fn build_edge_adjacency(mesh: &IndexedMesh) -> HashMap<(u32, u32), Vec<usize>> {
+///
+/// NOTE: We use quantized geometry positions (not vertex indices) as edge keys
+/// because tobj::GPU_LOAD_OPTIONS duplicates vertices at the same position
+/// when they have different UVs. Using vertex indices would incorrectly treat
+/// geometrically shared edges as separate.
+fn build_edge_adjacency(mesh: &IndexedMesh) -> HashMap<PosEdgeKey, Vec<usize>> {
     let num_faces = mesh.triangle_count();
-    let mut edge_map: HashMap<(u32, u32), Vec<(usize, [f32; 2], [f32; 2])>> = HashMap::new();
+    let mut edge_map: HashMap<PosEdgeKey, Vec<(usize, [f32; 2], [f32; 2])>> = HashMap::new();
 
     for face in 0..num_faces {
         let i0 = mesh.indices[face * 3] as usize;
@@ -192,15 +332,23 @@ fn build_edge_adjacency(mesh: &IndexedMesh) -> HashMap<(u32, u32), Vec<usize>> {
 
         let verts = [i0, i1, i2];
         for e in 0..3 {
-            let va = verts[e] as u32;
-            let vb = verts[(e + 1) % 3] as u32;
-            let edge_key = if va < vb { (va, vb) } else { (vb, va) };
+            let vi_a = verts[e];
+            let vi_b = verts[(e + 1) % 3];
 
-            let uv_a = [mesh.uvs[verts[e] * 2], mesh.uvs[verts[e] * 2 + 1]];
-            let uv_b = [
-                mesh.uvs[verts[(e + 1) % 3] * 2],
-                mesh.uvs[verts[(e + 1) % 3] * 2 + 1],
+            let pos_a = [
+                mesh.positions[vi_a * 3],
+                mesh.positions[vi_a * 3 + 1],
+                mesh.positions[vi_a * 3 + 2],
             ];
+            let pos_b = [
+                mesh.positions[vi_b * 3],
+                mesh.positions[vi_b * 3 + 1],
+                mesh.positions[vi_b * 3 + 2],
+            ];
+            let edge_key = make_pos_edge_key(pos_a, pos_b);
+
+            let uv_a = [mesh.uvs[vi_a * 2], mesh.uvs[vi_a * 2 + 1]];
+            let uv_b = [mesh.uvs[vi_b * 2], mesh.uvs[vi_b * 2 + 1]];
 
             edge_map
                 .entry(edge_key)
@@ -210,8 +358,9 @@ fn build_edge_adjacency(mesh: &IndexedMesh) -> HashMap<(u32, u32), Vec<usize>> {
     }
 
     // Build adjacency: faces sharing an edge with matching UVs
-    let eps = 1e-5;
-    let mut adjacency: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    // Use a larger epsilon to account for floating-point errors after triangle clipping
+    let eps = 1e-4;
+    let mut adjacency: HashMap<PosEdgeKey, Vec<usize>> = HashMap::new();
 
     for (edge_key, entries) in &edge_map {
         // For each pair of faces on this edge, check UV match
@@ -250,7 +399,7 @@ fn uv_close(a: &[f32; 2], b: &[f32; 2], eps: f32) -> bool {
 /// BFS island detection.
 ///
 /// Returns connected components via BFS over face adjacency.
-fn detect_islands(mesh: &IndexedMesh, adjacency: &HashMap<(u32, u32), Vec<usize>>) -> Vec<UvIsland> {
+fn detect_islands(mesh: &IndexedMesh, adjacency: &HashMap<PosEdgeKey, Vec<usize>>) -> Vec<UvIsland> {
     let num_faces = mesh.triangle_count();
     let mut visited = vec![false; num_faces];
     let mut islands = Vec::new();
@@ -617,6 +766,8 @@ fn composite_atlas(
 
         for py in 0..inner_h {
             let v = island.uv_min[1] + (py as f32 / inner_h.max(1) as f32) * uv_range_v;
+            // UV V was already flipped in obj_loader (1.0 - v) to match glTF/image coords.
+            // Image Y=0 is top, glTF UV v=0 is also top, so no further flip needed.
             let sv = ((v.fract() + 1.0).fract() * src_h as f32) as u32 % src_h;
             let ay = dest_y0 + py;
             if ay >= atlas_size {
